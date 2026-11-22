@@ -21,6 +21,12 @@ pub const AIGPDK_SRAM_ADDR_WIDTH: usize = 13;
 
 pub const AIGPDK_SRAM_SIZE: usize = 1 << 13;
 
+/// The address width of an EXTROM (external read-only table).
+///
+/// The word width is always 32.  The depth is not bounded by the macro; the
+/// host supplies a blob and the kernel masks the address with the table length.
+pub const AIGPDK_EXTROM_ADDR_WIDTH: usize = 26;
+
 impl LeafPinProvider for AIGPDKLeafPins {
     fn direction_of(
         &self,
@@ -60,6 +66,14 @@ impl LeafPinProvider for AIGPDKLeafPins {
              "PORT_R_RD_DATA",
              Some(0..=31)) => Direction::O,
 
+            // External read-only table: address in, 32-bit data out.
+            ("$GEM_EXTROM_",
+             "ADDR",
+             Some(0..=25)) => Direction::I,
+            ("$GEM_EXTROM_",
+             "RDATA",
+             Some(0..=31)) => Direction::O,
+
             _ => {
                 use netlistdb::{GeneralPinName, HierName};
                 panic!("Cannot recognize pin type {}, please make sure the verilog netlist is synthesized in GEM's aigpdk.",
@@ -87,6 +101,12 @@ impl LeafPinProvider for AIGPDKLeafPins {
                 => Some(SVerilogRange(12, 0)),
             ("$__RAMGEM_SYNC_",
              "PORT_W_WR_EN" | "PORT_W_WR_DATA" | "PORT_R_RD_DATA")
+                => Some(SVerilogRange(31, 0)),
+            ("$GEM_EXTROM_",
+             "ADDR")
+                => Some(SVerilogRange(25, 0)),
+            ("$GEM_EXTROM_",
+             "RDATA")
                 => Some(SVerilogRange(31, 0)),
             _ => None
         }

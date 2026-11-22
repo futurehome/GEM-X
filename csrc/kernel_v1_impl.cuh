@@ -27,6 +27,8 @@ __device__ void simulate_block_v1(
   const u32 *__restrict__ input_state,
   u32 *__restrict__ output_state,
   u32 *__restrict__ sram_data,
+  const u32 *__restrict__ extrom_storage,
+  u32 extrom_mask,
   u32 *__restrict__ shared_metadata,
   u32 *__restrict__ shared_writeouts,
   u32 *__restrict__ shared_state
@@ -51,6 +53,7 @@ __device__ void simulate_block_v1(
     int sram_offset = shared_metadata[5];
     int num_global_read_rounds = shared_metadata[6];
     int num_output_duplicates = shared_metadata[7];
+    int num_extroms = shared_metadata[8];
     u32 writeout_hook_i = shared_metadata[128 + threadIdx.x / 2];
     if(threadIdx.x % 2 == 0) {
       writeout_hook_i = writeout_hook_i & ((1 << 16) - 1);
@@ -230,7 +233,7 @@ __device__ void simulate_block_v1(
 
     // sram read fires here.
     u32 *ram = nullptr;
-    u32 r, w0;
+    u32 r, w0, r_rom = 0;
     u32 port_w_addr_iv, port_w_wr_en, port_w_wr_data_iv;
     if(threadIdx.x < num_srams * 4) {
       u32 addrs = sram_duplicate_t;
@@ -250,6 +253,16 @@ __device__ void simulate_block_v1(
         ram = sram_data + sram_st;
         r = ram[port_r_addr_iv];
         w0 = ram[port_w_addr_iv];
+      }
+    }
+
+    // External read-only table read. One lane group per instance; the address
+    // was gathered into sram_duplicate_t by the permutation above.
+    if(threadIdx.x >= num_srams * 4 &&
+       threadIdx.x < (num_srams + num_extroms) * 4) {
+      if(threadIdx.x % 4 == 0) {
+        u32 a = sram_duplicate_t & ((1u << 26) - 1);
+        r_rom = extrom_storage[a & extrom_mask];
       }
     }
     // __syncthreads();
@@ -282,16 +295,23 @@ __device__ void simulate_block_v1(
 #undef GEMV1_SHUF_CLKEN_K
 #undef GEMV1_SHUF_CLKEN_K_4
 
-    // sram commit
+    // sram / extrom / duplicate write-out commit
     if(threadIdx.x < num_srams * 4) {
       if(threadIdx.x % 4 == 0) {
         u32 sram_i = threadIdx.x / 4;
-        shared_writeouts[num_ios - num_srams + sram_i] = r;
+        shared_writeouts[num_ios - num_srams - num_extroms + sram_i] = r;
         ram[port_w_addr_iv] = (w0 & ~port_w_wr_en) | (port_w_wr_data_iv & port_w_wr_en);
       }
     }
-    else if(threadIdx.x < num_srams * 4 + num_output_duplicates) {
-      shared_writeouts[num_ios - num_srams - num_output_duplicates + (threadIdx.x - num_srams * 4)] = sram_duplicate_t;
+    else if(threadIdx.x < (num_srams + num_extroms) * 4) {
+      if(threadIdx.x % 4 == 0) {
+        u32 rom_i = threadIdx.x / 4 - num_srams;
+        shared_writeouts[num_ios - num_extroms + rom_i] = r_rom;
+      }
+    }
+    else if(threadIdx.x < (num_srams + num_extroms) * 4 + num_output_duplicates) {
+      shared_writeouts[num_ios - num_srams - num_extroms - num_output_duplicates
+                       + (threadIdx.x - (num_srams + num_extroms) * 4)] = sram_duplicate_t;
     }
 
     __syncthreads();
@@ -317,6 +337,8 @@ __global__ void simulate_v1_noninteractive_simple_scan(
   const usize *__restrict__ blocks_start,
   const u32 *__restrict__ blocks_data,
   u32 *__restrict__ sram_data,
+  const u32 *__restrict__ extrom_storage,
+  u32 extrom_mask,
   usize num_cycles,
   usize state_size,
   u32 *__restrict__ states_noninteractive
@@ -342,6 +364,7 @@ __global__ void simulate_v1_noninteractive_simple_scan(
         states_noninteractive + cycle_i * state_size,
         states_noninteractive + (cycle_i + 1) * state_size,
         sram_data,
+        extrom_storage, extrom_mask,
         shared_metadata, shared_writeouts, shared_state
         );
       cooperative_groups::this_grid().sync();

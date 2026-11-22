@@ -3,7 +3,7 @@
 //! Partition scheduler and flattener
 
 use crate::aig::{AIG, EndpointGroup, DriverType};
-use crate::aigpdk::AIGPDK_SRAM_ADDR_WIDTH;
+use crate::aigpdk::{AIGPDK_SRAM_ADDR_WIDTH, AIGPDK_EXTROM_ADDR_WIDTH};
 use crate::pe::{Partition, BOOMERANG_NUM_STAGES};
 use crate::staging::StagedAIG;
 use indexmap::IndexMap;
@@ -168,6 +168,8 @@ struct FlatteningPart {
     after_writeout_pin2pos: IndexMap<usize, u16>,
     /// the number of SRAMs to simulate in this part.
     num_srams: u32,
+    /// the number of external read-only tables in this part.
+    num_extroms: u32,
     /// number of normal writeouts
     num_normal_writeouts: u32,
     /// number of writeout slots for output duplication
@@ -250,6 +252,7 @@ impl FlatteningPart {
         self.num_normal_writeouts = part.stages.iter()
             .map(|s| s.write_outs.len()).sum::<usize>() as u32;
         self.num_srams = 0;
+        self.num_extroms = 0;
 
         // map: output aig pin id -> ((clken, data iv) -> pos)
         let mut comb_outputs_activations =
@@ -258,6 +261,9 @@ impl FlatteningPart {
             match staged.get_endpoint_group(aig, endpt_i) {
                 EndpointGroup::RAMBlock(_) => {
                     self.num_srams += 1;
+                },
+                EndpointGroup::ExtRom(_) => {
+                    self.num_extroms += 1;
                 },
                 EndpointGroup::PrimaryOutput(idx) => {
                     comb_outputs_activations.entry(idx >> 1)
@@ -281,7 +287,10 @@ impl FlatteningPart {
                 + 31) / 32) as u32;
         self.comb_outputs_activations = comb_outputs_activations;
 
-        self.num_writeouts = self.num_normal_writeouts + self.num_srams + self.num_duplicate_writeouts;
+        self.num_writeouts = self.num_normal_writeouts
+            + self.num_duplicate_writeouts
+            + self.num_srams
+            + self.num_extroms;
 
         self.after_writeout_pin2pos = self.parts_after_writeouts.iter().enumerate()
             .filter_map(|(i, &pin)| {
@@ -349,8 +358,11 @@ impl FlatteningPart {
         }
         else {
             self.cnt_placed_duplicate_permute += 1;
-            let dup_pos = ((self.num_writeouts - self.num_srams) * 32 - self.cnt_placed_duplicate_permute) as usize;
-            let dup_perm_pos = ((self.num_srams * 4 + self.num_duplicate_writeouts) * 32 - self.cnt_placed_duplicate_permute) as usize;
+            let dup_pos = ((self.num_writeouts - self.num_srams - self.num_extroms) * 32
+                           - self.cnt_placed_duplicate_permute) as usize;
+            let dup_perm_pos = (((self.num_srams + self.num_extroms) * 4
+                                 + self.num_duplicate_writeouts) * 32
+                                - self.cnt_placed_duplicate_permute) as usize;
             if dup_perm_pos >= 8192 {
                 panic!("sram duplicate bit larger than expected..")
                 // dup_perm_pos = 8191;
@@ -387,11 +399,14 @@ impl FlatteningPart {
         self.cnt_placed_duplicate_permute = 0;
 
         let mut cur_sram_id = 0;
+        let mut cur_rom_id = 0;
         for &endpt_i in &part.endpoints {
             match staged.get_endpoint_group(aig, endpt_i) {
                 EndpointGroup::RAMBlock(ram) => {
-                    let sram_rd_data_local_offset = self.num_writeouts as usize - self.num_srams as usize + cur_sram_id as usize;
-                    let sram_rd_data_global_start = self.state_start + self.num_writeouts - self.num_srams + cur_sram_id;
+                    let sram_rd_data_local_offset = self.num_writeouts as usize
+                        - self.num_srams as usize - self.num_extroms as usize + cur_sram_id as usize;
+                    let sram_rd_data_global_start = self.state_start + self.num_writeouts
+                        - self.num_srams - self.num_extroms + cur_sram_id;
                     let (perm_r_en_iv, perm_r_en_iv_inv, perm_r_en_iv_set0) = self.query_permute_with_pin_iv(ram.port_r_en_iv);
                     for k in 0..32 {
                         let d = ram.port_r_rd_data[k];
@@ -426,6 +441,34 @@ impl FlatteningPart {
                     }
                     cur_sram_id += 1;
                 },
+                EndpointGroup::ExtRom(rom) => {
+                    // Read data occupies one reserved slot at the tail, after
+                    // the SRAM slots: [sram rdata][extrom rdata].
+                    let rom_rd_local = (self.num_writeouts - self.num_extroms + cur_rom_id) as usize;
+                    let rom_rd_global = self.state_start + self.num_writeouts
+                        - self.num_extroms + cur_rom_id;
+                    for k in 0..32 {
+                        let d = rom.rdata[k];
+                        if d == usize::MAX { continue }
+                        input_map.insert(d, rom_rd_global * 32 + k as u32);
+                        output_map.insert(d << 1, rom_rd_global * 32 + k as u32);
+                        let (perm, inv, set0) = self.query_permute_with_pin_iv(1);
+                        self.place_clken_datainv(
+                            rom_rd_local * 32 + k,
+                            perm, inv, set0, 0
+                        );
+                    }
+                    // Address lanes: 4 slots per instance, after all SRAM
+                    // permutation slots.
+                    let st = ((self.num_srams + cur_rom_id) * 4 * 32) as usize;
+                    for k in 0..AIGPDK_EXTROM_ADDR_WIDTH {
+                        self.place_sram_duplicate(
+                            st + k,
+                            self.query_permute_with_pin_iv(rom.addr_iv[k])
+                        );
+                    }
+                    cur_rom_id += 1;
+                },
                 EndpointGroup::PrimaryOutput(idx_iv) => {
                     if idx_iv == 0 {
                         panic!("primary output has zero..??")
@@ -459,6 +502,7 @@ impl FlatteningPart {
             }
         }
         assert_eq!(cur_sram_id, self.num_srams);
+        assert_eq!(cur_rom_id, self.num_extroms);
         assert_eq!((self.cnt_placed_duplicate_permute + 31) / 32, self.num_duplicate_writeouts);
 
         // println!("test clken_permute: {:?}, wos (w/o sram or dup): {:?}", self.clken_permute, self.parts_after_writeouts);
@@ -480,6 +524,7 @@ impl FlatteningPart {
         script.push(self.sram_start);
         script.push(0);   // [6]=num global read rounds, assigned later
         script.push(self.num_duplicate_writeouts);
+        script.push(self.num_extroms);
         // padding
         while script.len() < 128 {
             script.push(0);

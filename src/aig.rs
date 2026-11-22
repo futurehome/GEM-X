@@ -6,7 +6,7 @@
 
 use netlistdb::{NetlistDB, GeneralPinName, Direction};
 use indexmap::{IndexMap, IndexSet};
-use crate::aigpdk::AIGPDK_SRAM_ADDR_WIDTH;
+use crate::aigpdk::{AIGPDK_SRAM_ADDR_WIDTH, AIGPDK_EXTROM_ADDR_WIDTH};
 
 /// A DFF.
 #[derive(Debug, Default, Clone)]
@@ -36,6 +36,25 @@ pub struct RAMBlock {
     pub port_w_wr_data_iv: [usize; 32],
 }
 
+/// A read-only external table (`$GEM_EXTROM_`).
+///
+/// Unlike a RAMBlock it has no write port and no clock: the data lives in a
+/// host-supplied device buffer, and the read is a combinational table lookup.
+#[derive(Debug, Clone)]
+pub struct ExtRom {
+    pub addr_iv: [usize; AIGPDK_EXTROM_ADDR_WIDTH],
+    pub rdata: [usize; 32],
+}
+
+impl Default for ExtRom {
+    fn default() -> Self {
+        Self {
+            addr_iv: [usize::MAX; AIGPDK_EXTROM_ADDR_WIDTH],
+            rdata: [usize::MAX; 32],
+        }
+    }
+}
+
 /// A type of endpoint group. can be a primary output-related pin,
 /// a D flip-flop, or a ram block.
 ///
@@ -50,6 +69,7 @@ pub enum EndpointGroup<'i> {
     PrimaryOutput(usize),
     DFF(&'i DFF),
     RAMBlock(&'i RAMBlock),
+    ExtRom(&'i ExtRom),
     StagedIOPin(usize),
 }
 
@@ -78,6 +98,11 @@ impl EndpointGroup<'_> {
                     f(ram.port_w_wr_data_iv[i] >> 1);
                 }
             },
+            Self::ExtRom(rom) => {
+                for i in 0..AIGPDK_EXTROM_ADDR_WIDTH {
+                    f(rom.addr_iv[i] >> 1);
+                }
+            },
             Self::StagedIOPin(idx) => f(idx),
         }
     }
@@ -101,6 +126,8 @@ pub enum DriverType {
     DFF(usize),
     /// Driven by a 13-bit by 32-bit RAM block (with its index)
     SRAM(usize),
+    /// Driven by an external read-only table (with its index)
+    ExtRom(usize),
     /// Tie0: tied to zero. Only the 0-th aig pin is allowed to have this.
     Tie0
 }
@@ -140,6 +167,8 @@ pub struct AIG {
     pub dffs: IndexMap<usize, DFF>,
     /// The SRAMs, indexed by cell id
     pub srams: IndexMap<usize, RAMBlock>,
+    /// External read-only tables, indexed by cell id
+    pub extroms: IndexMap<usize, ExtRom>,
     /// The fanout CSR start array.
     pub fanouts_start: Vec<usize>,
     /// The fanout CSR array.
@@ -372,6 +401,13 @@ impl AIG {
             let sram = self.srams.entry(cellid).or_default();
             sram.port_r_rd_data[netlistdb.pinnames[pinid].2.unwrap() as usize] = o;
         }
+        else if celltype == "$GEM_EXTROM_" {
+            let o = self.add_aigpin(DriverType::ExtRom(cellid));
+            self.pin2aigpin_iv[pinid] = o << 1;
+            assert_eq!(netlistdb.pinnames[pinid].1.as_str(), "RDATA");
+            let rom = self.extroms.entry(cellid).or_default();
+            rom.rdata[netlistdb.pinnames[pinid].2.unwrap() as usize] = o;
+        }
         else if celltype == "CKLNQD" {
             let mut prev_cp = usize::MAX;
             let mut prev_en = usize::MAX;
@@ -565,6 +601,17 @@ impl AIG {
                 }
                 *aig.srams.get_mut(&cellid).unwrap() = sram;
             }
+            else if netlistdb.celltypes[cellid].as_str() == "$GEM_EXTROM_" {
+                let mut rom = aig.extroms.entry(cellid).or_default().clone();
+                for pinid in netlistdb.cell2pin.iter_set(cellid) {
+                    let bit = netlistdb.pinnames[pinid].2.map(|i| i as usize);
+                    let pin_iv = aig.pin2aigpin_iv[pinid];
+                    if netlistdb.pinnames[pinid].1.as_str() == "ADDR" {
+                        rom.addr_iv[bit.unwrap()] = pin_iv;
+                    }
+                }
+                *aig.extroms.get_mut(&cellid).unwrap() = rom;
+            }
         }
 
         aig.fanouts_start = vec![0; aig.num_aigpins + 2];
@@ -638,7 +685,7 @@ impl AIG {
     }
 
     pub fn num_endpoint_groups(&self) -> usize {
-        self.primary_outputs.len() + self.dffs.len() + self.srams.len()
+        self.primary_outputs.len() + self.dffs.len() + self.srams.len() + self.extroms.len()
     }
 
     pub fn get_endpoint_group(&self, endpt_id: usize) -> EndpointGroup {
@@ -648,8 +695,11 @@ impl AIG {
         else if endpt_id < self.primary_outputs.len() + self.dffs.len() {
             EndpointGroup::DFF(&self.dffs[endpt_id - self.primary_outputs.len()])
         }
-        else {
+        else if endpt_id < self.primary_outputs.len() + self.dffs.len() + self.srams.len() {
             EndpointGroup::RAMBlock(&self.srams[endpt_id - self.primary_outputs.len() - self.dffs.len()])
+        }
+        else {
+            EndpointGroup::ExtRom(&self.extroms[endpt_id - self.primary_outputs.len() - self.dffs.len() - self.srams.len()])
         }
     }
 }

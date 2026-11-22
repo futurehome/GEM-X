@@ -42,6 +42,11 @@ struct SimulatorArgs {
     /// (this view is often incorrect..)
     #[clap(long)]
     input_vcd_scope: Option<String>,
+    /// External read-only table blob (u32 little-endian words). One table is
+    /// shared by all $GEM_EXTROM_ instances; its length is rounded up to a
+    /// power of two and used as the address mask.
+    #[clap(long)]
+    ext_table: Option<PathBuf>,
     /// Output VCD path (must be writable)
     output_vcd: String,
     /// The scope path of top module in the output VCD.
@@ -171,6 +176,8 @@ fn simulate_block_v1(
     script: &[u32],
     input_state: &[u32], output_state: &mut [u32],
     sram_data: &mut [u32],
+    extrom_storage: &[u32],
+    extrom_mask: u32,
     debug_verbose: bool,
 ) {
     let mut script_pi = 0;
@@ -183,6 +190,7 @@ fn simulate_block_v1(
         let sram_offset = script[script_pi + 5];
         let num_global_read_rounds = script[script_pi + 6];
         let num_output_duplicates = script[script_pi + 7];
+        let num_extroms = script[script_pi + 8];
         let mut writeout_hooks = vec![0; 256];
         for i in 0..128 {
             let t = script[script_pi + 128 + i];
@@ -324,9 +332,10 @@ fn simulate_block_v1(
             }
         }
 
-        let mut sram_duplicate_perm = vec![0u32; (num_srams * 4 + num_output_duplicates) as usize];
+        let perm_len = ((num_srams + num_extroms) * 4 + num_output_duplicates) as usize;
+        let mut sram_duplicate_perm = vec![0u32; perm_len];
         for k_outer in 0..4 {
-            for i in 0..(num_srams * 4 + num_output_duplicates) {
+            for i in 0..perm_len {
                 for k_inner in 0..4 {
                     let k = k_outer * 4 + k_inner;
                     let t_shuffle = script[script_pi + (i * 4 + k_inner) as usize];
@@ -338,7 +347,7 @@ fn simulate_block_v1(
             }
             script_pi += 256 * 4;
         }
-        for i in 0..(num_srams * 4 + num_output_duplicates) as usize {
+        for i in 0..perm_len {
             sram_duplicate_perm[i] &= !script[script_pi + i * 4 + 1];
             sram_duplicate_perm[i] ^= script[script_pi + i * 4];
         }
@@ -357,14 +366,21 @@ fn simulate_block_v1(
             let ram = &mut sram_data[sram_st..sram_ed];
             let r = ram[port_r_addr_iv as usize];
             let w0 = ram[port_w_addr_iv as usize];
-            writeouts[(num_ios - num_srams + sram_i_u32) as usize] = r;
+            writeouts[(num_ios - num_srams - num_extroms + sram_i_u32) as usize] = r;
             ram[port_w_addr_iv as usize] = (w0 & !port_w_wr_en) | (port_w_wr_data_iv & port_w_wr_en);
             // println!("sram for part id {} index {sram_i_u32}: port_r_addr_iv {port_r_addr_iv} port_w_addr_iv {port_w_addr_iv} port_w_wr_en {port_w_wr_en} port_w_wr_data_iv {port_w_wr_data_iv}", parts_indices[part_i_dbg - 1]);
         }
 
+        for rom_i in 0..num_extroms {
+            let addrs = sram_duplicate_perm[((num_srams + rom_i) * 4) as usize];
+            let a = (addrs & ((1 << 26) - 1)) & extrom_mask;
+            let r = extrom_storage.get(a as usize).copied().unwrap_or(0);
+            writeouts[(num_ios - num_extroms + rom_i) as usize] = r;
+        }
+
         for i in 0..num_output_duplicates {
-            writeouts[(num_ios - num_srams - num_output_duplicates + i) as usize] =
-                sram_duplicate_perm[(num_srams * 4 + i) as usize];
+            writeouts[(num_ios - num_srams - num_extroms - num_output_duplicates + i) as usize] =
+                sram_duplicate_perm[((num_srams + num_extroms) * 4 + i) as usize];
         }
 
         if debug_verbose {
@@ -673,6 +689,28 @@ fn main() {
     let device = Device::CUDA(0);
     input_states_uvec.as_mut_uptr(device);
     let mut sram_storage = UVec::new_zeroed(script.sram_storage_size as usize, device);
+
+    // External read-only table: host -> device, one table shared by all
+    // instances. Round up to a power of two so the kernel can mask instead of
+    // comparing against the length.
+    let extrom_host: Vec<u32> = match &args.ext_table {
+        Some(path) => {
+            let bytes = std::fs::read(path).expect("failed to read --ext-table");
+            assert!(bytes.len() % 4 == 0, "--ext-table size must be a multiple of 4 bytes");
+            let mut host: Vec<u32> = bytes.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let len = host.len().next_power_of_two().max(1);
+            host.resize(len, 0);
+            clilog::info!("ext table: {} words ({} KiB)", len, len * 4 / 1024);
+            host
+        }
+        None => vec![0u32],
+    };
+    let extrom_mask = (extrom_host.len().max(1) - 1) as u32;
+    let mut extrom_storage: UVec<u32> = extrom_host.clone().into();
+    extrom_storage.as_mut_uptr(device);
+
     device.synchronize();
     let timer_sim = clilog::stimer!("simulation");
     ucci::simulate_v1_noninteractive_simple_scan(
@@ -680,6 +718,7 @@ fn main() {
         script.num_major_stages,
         &script.blocks_start, &script.blocks_data,
         &mut sram_storage,
+        &extrom_storage, extrom_mask,
         offsets_timestamps.len(),
         script.reg_io_state_size as usize,
         &mut input_states_uvec,
@@ -703,6 +742,8 @@ fn main() {
                         &input_states_sanity[(i * script.reg_io_state_size as usize)..((i + 1) * script.reg_io_state_size as usize)],
                         &mut output_state,
                         &mut sram_storage_sanity,
+                        &extrom_host,
+                        extrom_mask,
                         false
                     );
                 }

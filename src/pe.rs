@@ -514,6 +514,7 @@ impl Partition {
         let mut realized_inputs = staged.primary_inputs.as_ref()
             .cloned().unwrap_or_default();
         let mut num_srams = 0;
+        let mut num_extroms = 0;
         let mut comb_outputs_activations = IndexMap::<usize, IndexSet<usize>>::new();
         for &endpt_i in endpoints {
             let edg = staged.get_endpoint_group(aig, endpt_i);
@@ -530,6 +531,9 @@ impl Partition {
                 EndpointGroup::RAMBlock(_) => {
                     num_srams += 1;
                 },
+                EndpointGroup::ExtRom(_) => {
+                    num_extroms += 1;
+                },
                 EndpointGroup::StagedIOPin(pin) => {
                     comb_outputs_activations.entry(pin).or_default().insert(2);
                 },
@@ -538,9 +542,12 @@ impl Partition {
         let num_output_dups = comb_outputs_activations.iter()
             .map(|(_, ckens)| ckens.len() - 1)
             .sum::<usize>();
-        let num_reserved_writeouts = num_srams + (num_output_dups + 31) / 32;
+        // An EXTROM costs one reserved read-data slot plus four permutation
+        // slots for its (up to 32-bit) read address, like an SRAM without the
+        // write port lanes.
+        let num_reserved_writeouts = num_srams + num_extroms + (num_output_dups + 31) / 32;
         if num_reserved_writeouts >= BOOMERANG_MAX_WRITEOUTS ||
-            num_srams * 4 + num_output_dups > BOOMERANG_MAX_WRITEOUTS
+            (num_srams + num_extroms) * 4 + num_output_dups > BOOMERANG_MAX_WRITEOUTS
         {
             // overflowed writeout
             return None
