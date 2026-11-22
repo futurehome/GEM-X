@@ -873,6 +873,34 @@ fn build_flattened_script_v1(
     blocks_start.push(blocks_data.len());
     blocks_data.extend((0..NUM_THREADS_V1 * 8).map(|_| 0)); // padding
 
+    // Optional inspection dump. GEM_DUMP_SCRIPT=<path> writes, before the
+    // script is moved into FlattenedScriptV1:
+    //   <path>        blocks_data, u32 little-endian words
+    //   <path>.start  blocks_start, usize entries (u64 little-endian here,
+    //                 since usize is 8 bytes on x86_64)
+    if let Some(dump) = std::env::var_os("GEM_DUMP_SCRIPT").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(dump);
+        let mut bytes = Vec::with_capacity(blocks_data.len() * 4);
+        for w in &blocks_data {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap_or_else(|e| {
+            panic!("GEM_DUMP_SCRIPT: cannot write {}: {e}", path.display())
+        });
+        let start_path = path.with_extension("start");
+        let mut sbytes = Vec::with_capacity(blocks_start.len() * 8);
+        for s in &blocks_start {
+            sbytes.extend_from_slice(&(*s as u64).to_le_bytes());
+        }
+        std::fs::write(&start_path, &sbytes).unwrap_or_else(|e| {
+            panic!("GEM_DUMP_SCRIPT: cannot write {}: {e}", start_path.display())
+        });
+        clilog::info!(
+            "GEM_DUMP_SCRIPT: {} u32 words -> {}; {} usize (u64 LE) entries -> {}",
+            blocks_data.len(), path.display(),
+            blocks_start.len(), start_path.display());
+    }
+
     clilog::info!("Built script for {} blocks, reg/io state size {}, sram size {}, script size {}",
                   num_blocks, sum_state_start, sum_srams_start, blocks_data.len());
 

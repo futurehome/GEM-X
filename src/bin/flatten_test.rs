@@ -54,6 +54,9 @@ struct SimulatorArgs {
     /// whether to enable debug shell, after a timestamp.
     #[clap(long)]
     launch_debug_shell_after: Option<u64>,
+    /// number of blocks to flatten for (mirrors cuda_test's num_blocks).
+    #[clap(long, default_value_t = 5)]
+    num_blocks: usize,
 }
 
 fn hash_of<T: Hash>(x: &T) -> u64 {
@@ -454,8 +457,16 @@ fn main() {
     let script = FlattenedScriptV1::from(
         &aig, &stageds.iter().map(|(_, _, staged)| staged).collect::<Vec<_>>(),
         &parts_in_stages.iter().map(|ps| ps.as_slice()).collect::<Vec<_>>(),
-        5, input_layout
+        args.num_blocks, input_layout
     );
+
+    {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        let mut h = DefaultHasher::new();
+        script.blocks_data.hash(&mut h);
+        println!("Script hash: {}", h.finish());
+    }
 
     // simulate with the script.
     let input_vcd = File::open(&args.input_vcd).unwrap();
